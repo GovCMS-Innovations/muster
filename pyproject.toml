@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muster"
+version = "0.1.0"
+description = "Tickets across projects: a kanban with review steps, for people and agents"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Possum Hodgkin" }]
+dependencies = ["pyyaml"]
+
+[project.scripts]
+muster = "muster.cli:main"
+
+[tool.setuptools]
+packages = ["muster"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
