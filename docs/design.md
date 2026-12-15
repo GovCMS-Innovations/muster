@@ -67,6 +67,35 @@ waiting on them, then the sprint in its order. Blocked tickets (an open
 dependency or an explicit block) are left out. An agent only gets new work
 that was assigned to it; deciding who does what stays with a person.
 
+## Dispatch
+
+`muster dispatch REF` is `start` plus a launch. Under the workspace lock it
+checks the ticket can be started by that agent, writes the prompt (the ticket,
+the notes from earlier rounds, the test plan's results) and records `start`
+with the task and branch. Then it releases the lock and runs the agent's
+`dispatch` command with the terminal attached, since a session can last hours.
+A launcher that fails leaves the `start` on record with a note after it: the
+agent may have got part of the way, and hiding the attempt would be worse.
+
+muster names the branch and the task. It doesn't create the branch or the
+sandbox; the launcher does, because isolation is the workspace's choice.
+Deciding who is dispatched stays with a person: dispatch only goes to the
+ticket's dev, or to the agent named with `--to`.
+
+## Test plans
+
+A test plan is Rouseabout's: requirements, planned checks, executions against
+a revision, assessments, findings and retests. muster doesn't keep any of
+that. A project names its Rouseabout snapshot in `test_plan`, and muster asks
+one question of it: what does the plan say about this commit?
+
+Rouseabout answers when it is installed (`Ledger.from_snapshot(...).coverage`
+for the commit). Otherwise muster reads the coverage cached in the snapshot,
+and only if it was worked out for the same commit. The answer is shown by
+`muster tests` and `muster verify`, given to the reviewer and kept on the
+review receipt. It is not a receipt and it gates nothing: who must test what
+before release is a project's rule, and belongs with Rouseabout and Drover.
+
 ## Workspaces and sync
 
 A workspace (`$MUSTER_HOME`, default `~/.local/share/muster`) belongs to one

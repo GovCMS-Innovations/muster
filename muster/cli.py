@@ -7,6 +7,7 @@ people and agents.
     muster sprint open NAME | add REF... | remove REF... | show
     muster assign REF [--dev A] [--review a:kind,b:kind] [--owner P]
     muster start | submit | pass REF [--as A] [--note TEXT]
+    muster dispatch REF [--to AGENT]   start an agent on a ticket, with its prompt
     muster return REF --note TEXT      send it back to the dev
     muster note REF TEXT | block REF REASON | unblock REF
     muster new -p PROJECT TITLE        claim an id and write a stub
@@ -17,6 +18,7 @@ people and agents.
     muster ok -p PROJECT [--quote ..]  record a person's OK, after the review
     muster verify -p PROJECT [--rev R] are all three on record for this change?
     muster receipts -p PROJECT         what is on record for this change
+    muster tests -p PROJECT [--rev R]  what the project's test plan says, if it has one
 
 REF is PROJECT:ID, or a bare ID when only one project has it. --as says
 which actor did it (default: you); an agent's events are recorded as
@@ -33,7 +35,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import board, capture, config, formats, receipts, state
+from . import board, capture, config, formats, receipts, state, testplan
 
 TOOL_ROOT = Path(__file__).resolve().parent.parent
 
@@ -236,19 +238,119 @@ def actor_of(args, ws):
     return who, ws.actor(who)
 
 
-def cmd_start(args, ws):
-    c = Ctx(ws).card(args.ref)
-    who, _ = actor_of(args, ws)
+def can_start(c, who, force):
     f = c.flow
-    if f.stage in ("review", "approved") and not args.force:
+    if f.stage in ("review", "approved") and not force:
         raise Refused(f"{c.ticket.key} is in {f.stage}; muster return it first")
-    if f.dev and f.dev != who and not args.force:
+    if f.dev and f.dev != who and not force:
         raise Refused(f"{c.ticket.key} is assigned to {f.dev}; --force to take it over")
     if any(a == who for a, _ in f.review):
         raise Refused(f"{who} is a reviewer of {c.ticket.key}, so can't be its dev")
+
+
+def cmd_start(args, ws):
+    c = Ctx(ws).card(args.ref)
+    who, _ = actor_of(args, ws)
+    can_start(c, who, args.force)
     ev = record(ws, state.new_event(ws, "start", by=who, ticket=c.ticket.key,
                                     task=args.task, note=args.note))
     emit(args, ev, f"{c.ticket.key}: {who} started (for {ev['for']})")
+
+
+# ---------------------------------------------------------------- dispatch
+
+def dispatch_prompt(c, p, branch, tests):
+    """The first thing a dispatched agent reads: what to do, where, what the
+    reviewers said last time, then the ticket itself."""
+    t, f = c.ticket, c.flow
+    try:
+        where = t.path.relative_to(p.repo)
+    except ValueError:
+        where = t.path
+    out = [f"You are picking up ticket {t.key}: {t.title}",
+           f"Project {p.name}, branch {branch}, round {f.round}.",
+           "",
+           f"Do the work on branch {branch}, in commits.",
+           f"When it is finished, set the ticket's status to review in {where}, in the same "
+           "commit as the finished work, so a reviewer sees the work and the ticket together.",
+           "Do not set it to done. Review and a person's approval come after you, and you do "
+           "not review or approve your own work."]
+    if f.notes:
+        out += ["", "## Notes from earlier rounds",
+                "Returned work comes with the reviewer's note. Deal with these first."
+                if f.rework else "What people and reviewers have said about this ticket."]
+        out += [f"- {ts[:16]} {by}: {text}" for ts, by, text in f.notes]
+    if tests:
+        out += ["", "## Tests", "The project has a test plan. For the commit you start from:"]
+        out += testplan.text(tests)
+    try:
+        body = t.path.read_text(errors="replace").strip()
+    except OSError as e:
+        body = f"(the ticket file could not be read: {e})"
+    out += ["", f"## The ticket ({where})", "", body, ""]
+    return "\n".join(out)
+
+
+def fill(command, values):
+    """Fill {name} placeholders in one pass, so text that is filled in (a
+    ticket quoting `{repo}`, say) is never filled in again."""
+    return [re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), a) for a in command]
+
+
+def cmd_dispatch(args, ws):
+    # Check and record under the workspace lock, like every other workflow
+    # step. The launcher runs after it is released: a session can last hours.
+    with flock(ws.events_path.with_suffix(".lock")):
+        c = Ctx(ws).card(args.ref)
+        t, f = c.ticket, c.flow
+        p = ws.projects[t.project]
+        who = args.to or f.dev
+        if not who:
+            raise Refused(f"{t.key} has no dev; muster assign it, or say --to AGENT")
+        actor = ws.actor(who)
+        if actor.kind != "agent":
+            raise Refused(f"{who} is a person; dispatch starts an agent")
+        if not actor.dispatch:
+            raise Refused(f"there is no way to start {who}; set `dispatch` under [agents.{who}] "
+                          "in muster.toml")
+        if not any(h in a for a in actor.dispatch for h in ("{prompt_file}", "{prompt}")):
+            raise Refused(f"[agents.{who}] dispatch passes neither {{prompt_file}} nor {{prompt}}, "
+                          "so the agent would start without its ticket")
+        can_start(c, who, args.force)
+        branch = args.branch or f"ticket/{t.id}"
+        task = args.task or branch
+        sha = subprocess.run(["git", "-C", str(p.repo), "rev-parse", "HEAD"],
+                             capture_output=True, text=True).stdout.strip()
+        prompt = dispatch_prompt(c, p, branch, testplan.summary(p, sha) if sha else None)
+        fills = {"repo": str(p.repo), "branch": branch, "task": task, "ticket": t.id,
+                 "project": p.name, "prompt": prompt}
+        if args.dry_run:
+            cmd = fill(actor.dispatch, {**fills, "prompt": "PROMPT", "prompt_file": "PROMPT_FILE"})
+            emit(args, {"ticket": t.key, "agent": who, "branch": branch, "task": task,
+                        "command": cmd, "prompt": prompt},
+                 f"{t.key}: would start {who} with: {' '.join(cmd)}\n\n{prompt}")
+            return 0
+        file = receipts.new_log("dispatch", p.name, t.id, ".md")
+        file.write_text(prompt)
+        cmd = fill(actor.dispatch, {**fills, "prompt_file": str(file)})
+        ev = record(ws, state.new_event(ws, "start", by=who, ticket=t.key, task=task,
+                                        branch=branch, prompt=str(file)))
+    if not args.json:
+        print(f"{t.key}: {who} started (for {ev['for']}) on {branch}; prompt {file}", flush=True)
+    try:
+        code = subprocess.run(cmd, cwd=p.repo).returncode
+        failure = f"exited {code}" if code else ""
+    except OSError as e:
+        code, failure = 127, f"could not run ({e.strerror or e})"
+    if failure:
+        # The start stays on record, with what happened after it: the agent
+        # may have got part of the way.
+        with flock(ws.events_path.with_suffix(".lock")):
+            record(ws, state.new_event(ws, "note", ticket=t.key,
+                                       text=f"dispatch: the launcher for {who} {failure}"))
+    emit(args, {**ev, "exit": code},
+         f"{t.key}: the launcher for {who} {failure or 'finished'}")
+    return 1 if failure else 0
 
 
 def cmd_submit(args, ws):
@@ -508,6 +610,11 @@ def cmd_review(args, ws):
     cmd = [a.replace("{base}", ch[2]) for a in review_command(p, who)]
     if args.title:
         cmd += ["--title", args.title]
+    tests = testplan.summary(p, sha, top)
+    if tests:
+        print("\n".join(testplan.text(tests)), file=sys.stderr, flush=True)
+        if who == "claude":
+            cmd += ["--context", "\n".join(testplan.text(tests))]
     out = receipts.new_log("reviews", p.name, sha, ".md")
     with capture.review(p, ws, args, ch, out) as delivery:
         code = receipts.run_logged(cmd, top, out, merge_stderr=False)
@@ -523,7 +630,8 @@ def cmd_review(args, ws):
             raise Refused(f"can't read the review report ({e}); nothing recorded. Read it: {out}") from None
         result = "findings" if counts["P0"] or counts["P1"] else "clean"
         ev = add_receipt(ws, who, p, "review", result, ch, base, ticket=args.ticket,
-                         dev=dev, findings=counts, file=str(out), drover_attempt=delivery.get("id"))
+                         dev=dev, findings=counts, file=str(out), drover_attempt=delivery.get("id"),
+                         tests=testplan.brief(tests) if tests else None)
         delivery["receipt"] = ev
     n = sum(counts.values())
     emit(args, ev, f"{p.name} {sha[:10]}: {who} review {result} "
@@ -574,8 +682,24 @@ def cmd_verify(args, ws):
     text += [f"  have {k}: {v['by']}{' for ' + v['for'] if v['for'] != v['by'] else ''} "
              f"{v['ts'][:16]} on {v['sha'][:10]}" for k, v in have.items()]
     text += [f"  missing {m}" for m in missing]
+    tests = testplan.summary(p, sha, top)
+    if tests:
+        # Shown, not required: the plan's results are Rouseabout's, not a receipt.
+        data["tests"] = tests
+        text += ["  " + line for line in testplan.text(tests, detail=False)]
     emit(args, data, "\n".join(text))
     return 0 if ok else 1
+
+
+def cmd_tests(args, ws):
+    p, top, _ = receipt_target(args, ws)
+    if not p.test_plan:
+        raise Refused(f"project {p.name} names no test plan; set `test_plan` to its "
+                      "Rouseabout snapshot in muster.toml")
+    sha = receipts.git(top, "rev-parse", args.rev).strip()
+    s = testplan.summary(p, sha, top)
+    emit(args, s, "\n".join(testplan.text(s)))
+    return 0 if s["ok"] else 1
 
 
 def cmd_receipts(args, ws):
@@ -634,6 +758,13 @@ def parser():
         sp.add_argument("--force", action="store_true")
         if name == "start":
             sp.add_argument("--task", help="the agent task doing the work")
+    sp = add("dispatch", help="start an agent on a ticket, with the ticket as its first prompt")
+    sp.add_argument("ref")
+    sp.add_argument("--to", help="the agent (default: the ticket's dev)")
+    sp.add_argument("--branch", help="default ticket/<ID>")
+    sp.add_argument("--task", help="what the card shows as doing the work (default: the branch)")
+    sp.add_argument("--dry-run", action="store_true", help="show the command and prompt; record nothing")
+    sp.add_argument("--force", action="store_true")
     sp = add("note")
     sp.add_argument("ref")
     sp.add_argument("text", nargs="+")
@@ -687,6 +818,8 @@ def parser():
     sp.add_argument("--dev")
     sp = add("receipts", help="list the receipts for a change")
     receipt_args(sp, rev=True)
+    sp = add("tests", help="what the project's test plan says about a commit")
+    receipt_args(sp, rev=True)
     sp = sub.add_parser("init")
     sp.add_argument("--me", required=True, help="your handle")
     sp.add_argument("--muster-repo", help="a muster checkout, to track muster's own tickets")
@@ -708,7 +841,8 @@ def main(argv=None):
             "unblock": lambda a, w: cmd_block(a, w, "unblock"),
             "new": cmd_new, "lint": cmd_lint, "log": cmd_log, "projects": cmd_projects,
             "merge": cmd_merge, "check": cmd_check, "review": cmd_review, "ok": cmd_ok,
-            "verify": cmd_verify, "receipts": cmd_receipts,
+            "verify": cmd_verify, "receipts": cmd_receipts, "dispatch": cmd_dispatch,
+            "tests": cmd_tests,
         }
         if args.cmd in MUTATING:
             with flock(ws.events_path.with_suffix(".lock")):
