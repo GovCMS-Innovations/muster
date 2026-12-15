@@ -18,6 +18,9 @@ muster.toml:
 
     [agents.claude]             # an agent family; it always runs for a person
     roles = ["dev", "review"]
+    # `muster dispatch` runs this to start the agent on a ticket. It fills in
+    # {repo}, {branch}, {task}, {ticket}, {project}, {prompt_file} and {prompt}.
+    dispatch = ["start-agent", "{repo}", "--branch", "{branch}", "--prompt-file", "{prompt_file}"]
 
     [agents.codex]
     roles = ["review", "dev"]
@@ -30,6 +33,7 @@ muster.toml:
     base = "origin/dev"                 # receipts: the branch changes go to
     ci = "scripts/ci-local.sh"          # receipts: `muster check` runs this
     # review = [...]                    # receipts: default is codex review --base {base}
+    test_plan = "assurance/snapshot.json"   # a Rouseabout snapshot (see testplan.py)
 
     [projects.muster]
     repo = "~/code/muster"
@@ -81,6 +85,7 @@ class Project:
     ci: list = field(default_factory=list)       # the local checks command
     review: list = field(default_factory=list)   # the review command; {base} is filled in
     drover_token: str = ""
+    test_plan: str = ""             # a Rouseabout snapshot, when the project has a test plan
 
 
 @dataclass
@@ -88,6 +93,7 @@ class Actor:
     id: str
     kind: str          # "human" or "agent"
     roles: list = field(default_factory=list)
+    dispatch: list = field(default_factory=list)   # agents: the command that starts one on a ticket
 
 
 @dataclass
@@ -165,7 +171,8 @@ def load(path=None):
         raise ConfigError(f"no workspace at {h}; run `muster init`")
     raw = tomllib.loads(f.read_text())
     people = {k: Actor(k, "human", list(v.get("roles", []))) for k, v in raw.get("people", {}).items()}
-    agents = {k: Actor(k, "agent", list(v.get("roles", []))) for k, v in raw.get("agents", {}).items()}
+    agents = {k: Actor(k, "agent", list(v.get("roles", [])), _cmd(v.get("dispatch")))
+              for k, v in raw.get("agents", {}).items()}
     clash = set(people) & set(agents)
     if clash:
         raise ConfigError(f"{', '.join(sorted(clash))} is both a person and an agent")
@@ -180,7 +187,8 @@ def load(path=None):
         projects[name] = Project(name, repo, repo / p.get("tickets", "tickets"), fmt,
                                  p.get("prefix", ""), p.get("remote", ""),
                                  p.get("base", "origin/dev"), _cmd(p.get("ci")),
-                                 _cmd(p.get("review")), p.get("drover_token", ""))
+                                 _cmd(p.get("review")), p.get("drover_token", ""),
+                                 str(p.get("test_plan", "")))
     me = os.environ.get("MUSTER_USER") or raw.get("me", "")
     if me not in people:
         raise ConfigError(f"me = '{me}' is not in [people]; set it in {f} or MUSTER_USER")

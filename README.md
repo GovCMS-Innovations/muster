@@ -15,9 +15,24 @@ It answers three questions:
 - **Was this change checked, reviewed and agreed before it went in?**
   `muster verify` says yes or no for one commit.
 
-muster does not run agents or judge their work. It keeps the queue and the
-record, so that a person always decides who does what and a person signs off
-at the end.
+muster can start an agent on a ticket and can run an agent's code review, but
+it does not decide who does what and it does not sign anything off. A person
+assigns the work and a person approves it; muster keeps the queue and the
+record of what happened in between.
+
+## Where it fits
+
+muster works on its own. Nothing below is needed to use it.
+
+- **muster** coordinates the work: tickets, who is doing what, the review
+  chain and the receipts for each change.
+- **Rouseabout** organises testing and assessment: test plans, what ran
+  against which revision, findings and retests. When a project has a
+  Rouseabout test plan, muster shows its results beside the checks and gives
+  them to the reviewer. See [Test plans](#test-plans).
+- **Drover** connects that work to a customer's authority, decisions and
+  records across organisations. muster can send it the evidence of a review.
+  See [Optional Drover review capture](#optional-drover-review-capture).
 
 ## How it works
 
@@ -127,6 +142,7 @@ muster log WEB1                             # everything that happened to it
 muster sprint open NAME | add REF... | remove REF... | show
 muster assign WEB1 --dev claude --review codex:code,sam:approve
 muster start | submit | pass WEB1 [--as ACTOR] [--note TEXT]
+muster dispatch WEB1 [--to AGENT]           # start an agent on it, with the ticket as its prompt
 muster return WEB1 --as codex --note "P1: ..."   # send it back to the dev
 muster note WEB1 TEXT | block WEB1 REASON | unblock WEB1
 muster lint                                 # tickets that are malformed or disagree with the board
@@ -136,6 +152,39 @@ muster projects
 A ticket reference is `PROJECT:ID`, or the bare id when only one project has
 it. `--as` says which actor did the step; the default is you. Every command
 takes `--json`, so a script or a model can drive muster and read the result.
+
+## Starting an agent on a ticket
+
+`muster dispatch WEB1` starts the ticket's dev agent on it. It writes the
+agent's first prompt, records `start` so the card shows who has it, then runs
+your launcher. The prompt holds:
+
+- the ticket file, and the branch to work on (`ticket/WEB1` unless you pass
+  `--branch`)
+- every note from earlier rounds, so returned work arrives with the
+  reviewer's reasons
+- the project's test plan results, when it has one
+- an instruction to set the ticket's status to `review` in the same commit as
+  the finished work, and to leave approval to others.
+
+muster does not ship a launcher, because where an agent runs (a sandbox, a
+container, a worktree) is yours to decide. Name the command per agent in
+`muster.toml`:
+
+```toml
+[agents.claude]
+dispatch = ["start-agent", "{repo}", "--branch", "{branch}", "--prompt-file", "{prompt_file}"]
+```
+
+muster fills in `{repo}`, `{branch}`, `{task}`, `{ticket}`, `{project}`,
+`{prompt_file}` and `{prompt}`. The command must take one of the last two, or
+muster refuses rather than start an agent without its ticket. It runs in the
+project's repo with your terminal attached, so an interactive session works.
+If it fails, the ticket gets a note saying so.
+
+`muster dispatch WEB1 --dry-run` prints the command and the prompt and records
+nothing. Only an agent can be dispatched, and only to a ticket it could
+`start`: not one in review, and not one it is a reviewer of.
 
 ## Review chain
 
@@ -182,6 +231,40 @@ signed in; muster uses its default model.
   validates both. The review does not run tests; `muster check` does.
 - Use `-C /path/to/worktree` to review a clean worktree without unrelated
   uncommitted work.
+
+### Test plans
+
+A project's checks (`ci`) say whether the build is sound. A test plan says
+what was meant to be tested and whether it was. Test plans belong to
+Rouseabout; muster reads the result. Name the project's Rouseabout snapshot:
+
+```toml
+[projects.website]
+test_plan = "assurance/snapshot.json"   # relative to the checkout, or absolute
+```
+
+```bash
+muster tests -p website             # exit 0 only when every planned check passed and no finding is open
+```
+
+```
+test plan: Release checks v3 on 4f1c2a9b07: 12 planned, 11 pass, 1 fail; 1 open finding(s): F1 (worked out by Rouseabout)
+  not passed: Totals match the signed source (fail)
+```
+
+With a test plan named:
+
+- `muster review` prints the result, gives it to a Claude reviewer as
+  background and keeps it on the review receipt, so the record shows what the
+  tests said when the change was reviewed. A Codex reviewer is not given it.
+- `muster verify` shows it. It does not require it: a change is ready on its
+  checks, review and OK, as before.
+- `muster dispatch` includes it in the agent's prompt.
+
+With Rouseabout installed in the same Python environment, it works out the
+result for the exact commit from the snapshot's records. Without it, muster
+shows the result the snapshot carries, and only when that was worked out for
+the same commit. Results for another commit are never shown as this one's.
 
 Receipts make the steps visible and cheap to check. They can't stop someone
 with shell access from recording one that isn't true, or from pushing with
